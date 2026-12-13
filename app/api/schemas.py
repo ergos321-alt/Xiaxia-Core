@@ -33,6 +33,7 @@ class ChatRequest(BaseModel):
 
     message: str = Field(min_length=1, max_length=50_000)
     conversation_id: str | None = Field(default=None, min_length=1, max_length=128)
+    model_profile: str | None = Field(default=None, min_length=1, max_length=64)
 
     @field_validator("message")
     @classmethod
@@ -47,6 +48,9 @@ class ChatResponse(BaseModel):
     reply: str
     conversation_id: str
     request_id: str
+    model_profile: str
+    provider: str
+    model: str
     human_takeover_required: bool | None = None
     takeover_url: str | None = None
     takeover_session_id: str | None = None
@@ -101,6 +105,9 @@ class HealthResponse(BaseModel):
 class ComponentStatus(BaseModel):
     name: str
     configured: bool
+    server_default_profile: str | None = None
+    provider: str | None = None
+    model: str | None = None
 
 
 class MemoryStatus(ComponentStatus):

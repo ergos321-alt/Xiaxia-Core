@@ -132,6 +132,8 @@ class HermesChatResult:
     conversation_id: str
     request_id: str
     model: str
+    provider: str
+    model_profile: str
     retrieved_memory_count: int
     memory_degraded: bool
     api_calls: int
@@ -143,6 +145,7 @@ class HermesChatResult:
 
 @dataclass(frozen=True)
 class HermesModelSelection:
+    profile: str
     provider: str
     model: str
     api_key: str | None = None
@@ -150,19 +153,63 @@ class HermesModelSelection:
     reasoning_effort: str | None = None
 
 
-def _hermes_model_selection(settings) -> HermesModelSelection:
-    """Select the provider at the existing Hermes boundary; Qwen remains rollback-ready."""
-    provider = os.getenv("HERMES_PROVIDER", "custom").strip().lower()
-    if provider == "custom":
+def _hermes_model_selection(
+    settings, model_profile: str | None = None
+) -> HermesModelSelection:
+    """Map a client profile to server-owned provider configuration."""
+    if model_profile is None:
+        provider = os.getenv("HERMES_PROVIDER", "custom").strip().lower()
+        if provider == "openai-codex":
+            model_profile = "gpt-5.6-sol"
+        elif provider == "custom":
+            model_profile = "qwen"
+        else:
+            raise ModelProviderError("Unsupported server default model provider")
+    if model_profile == "qwen":
         if not settings.qwen_api_key:
-            raise ModelProviderError("Qwen provider is not configured")
+            raise ModelProviderError(
+                "Qwen provider is not configured", code="missing_credential"
+            )
         return HermesModelSelection(
+            profile="qwen",
             provider="custom",
             model=settings.qwen_model,
             api_key=settings.qwen_api_key,
             base_url=settings.qwen_base_url,
         )
-    if provider == "openai-codex":
+    if model_profile == "grok-4.3":
+        if not settings.xai_api_key:
+            raise ModelProviderError(
+                "xAI provider is not configured", code="missing_credential"
+            )
+        return HermesModelSelection(
+            profile="grok-4.3",
+            provider="xai",
+            model="grok-4.3",
+            api_key=settings.xai_api_key,
+            base_url="https://api.x.ai/v1",
+            reasoning_effort="none",
+        )
+    if model_profile == "grok-4.7":
+        if not settings.xai_api_key:
+            raise ModelProviderError(
+                "xAI provider is not configured", code="missing_credential"
+            )
+        return HermesModelSelection(
+            profile="grok-4.7",
+            provider="xai",
+            model="grok-4.7",
+            api_key=settings.xai_api_key,
+            base_url="https://api.x.ai/v1",
+        )
+    if model_profile == "gpt-6-sol":
+        return HermesModelSelection(
+            profile="gpt-6-sol",
+            provider="openai-codex",
+            model="gpt-6-sol",
+            reasoning_effort="low",
+        )
+    if model_profile == "gpt-5.6-sol":
         model = os.getenv("HERMES_MODEL", "gpt-5.6-sol").strip()
         reasoning_effort = os.getenv("HERMES_REASONING_EFFORT", "low").strip().lower()
         if model != "gpt-5.6-sol":
@@ -174,36 +221,65 @@ def _hermes_model_selection(settings) -> HermesModelSelection:
                 "openai-codex production reasoning effort must be low"
             )
         return HermesModelSelection(
+            profile="gpt-5.6-sol",
             provider="openai-codex",
             model=model,
             reasoning_effort=reasoning_effort,
         )
-    raise ModelProviderError(f"Unsupported Hermes provider: {provider}")
+    raise ModelProviderError("Unsupported model profile", code="invalid_model_profile")
+
+
+def _hermes_provider_config(
+    provider: str,
+    model: str,
+    key: str | None,
+    base_url: str | None,
+    reasoning_effort: str | None,
+) -> dict:
+    """Build only the Hermes constructor fields owned by the selected profile."""
+    config = {"provider": provider, "model": model}
+    if provider == "custom":
+        config.update(api_key=key, base_url=base_url)
+    elif provider == "xai":
+        if not key:
+            raise ModelProviderError(
+                "xAI provider is not configured", code="missing_credential"
+            )
+        config.update(api_key=key, base_url=base_url)
+        if reasoning_effort is not None:
+            config["reasoning_config"] = {
+                "enabled": True,
+                "effort": reasoning_effort,
+            }
+    elif provider == "openai-codex":
+        allowed_models = {"gpt-5.6-sol", "gpt-6-sol"}
+        if model not in allowed_models or reasoning_effort != "low":
+            raise ModelProviderError(
+                "openai-codex model must use a supported Sol profile at low reasoning"
+            )
+        config["reasoning_config"] = {
+            "enabled": True,
+            "effort": reasoning_effort,
+        }
+    else:
+        raise ModelProviderError(f"Unsupported Hermes provider: {provider}")
+    return config
 
 
 def _authoritative_time_context(now: datetime | None = None) -> str:
     current = now or datetime.now(UTC)
     if current.tzinfo is None:
         raise ValueError("authoritative current time must be timezone-aware")
-    current_utc = current.astimezone(UTC).replace(microsecond=0)
-    local = current_utc.astimezone(ZoneInfo("Asia/Shanghai"))
-    return (
-        "Authoritative current time (machine generated):\n"
-        f"Local: {local.isoformat()}\n"
-        f"UTC: {current_utc.isoformat().replace('+00:00', 'Z')}\n"
-        "Timezone: Asia/Shanghai (UTC+08:00)\n"
-        "Convert relative user times from this timestamp. Do not infer the current time "
-        "from the conversation start date or browser tools."
-    )
+    local = current.astimezone(ZoneInfo("Asia/Shanghai")).replace(microsecond=0)
+    return local.isoformat()
 
 
 def _per_turn_message(message: str, now: datetime | None = None) -> str:
-    """Add machine time to the API turn while the clean user text is persisted."""
+    """Keep each turn's local time for chronology without replaying a long instruction."""
     return (
-        "<xiaxia_runtime_turn_context>\n"
+        "<xiaxia_message_time>"
         + _authoritative_time_context(now)
-        + "\n</xiaxia_runtime_turn_context>\n\n"
-        "The user's verbatim message follows:\n"
+        + "</xiaxia_message_time>\n"
         + message
     )
 
@@ -401,7 +477,16 @@ def run_hermes_cognition(message: str, conversation_id: str | None, key: str | N
     db = SessionDB(SESSION_DB)
     agent = None
     try:
-        if conversation_id and db.get_session(conversation_id):
+        previous_session = db.get_session(conversation_id) if conversation_id else None
+        previous_provider = None
+        if previous_session:
+            previous_provider = db.get_session_model_config_value(
+                conversation_id, "provider"
+            )
+            if not previous_provider:
+                recent_route = db.get_recent_session_model_route(conversation_id)
+                if recent_route and recent_route.get("model") == previous_session.get("model"):
+                    previous_provider = recent_route.get("billing_provider")
             session_id, history, _ = _load_resume_target(db, conversation_id)
         else:
             session_id, history = conversation_id, prior_history
@@ -421,20 +506,9 @@ def run_hermes_cognition(message: str, conversation_id: str | None, key: str | N
             single_query=True,
             thread_name="xiaxia-hermes-mcp-discovery",
         )
-        provider_config = {"provider": provider, "model": model}
-        if provider == "custom":
-            provider_config.update(api_key=key, base_url=base_url)
-        elif provider == "openai-codex":
-            if reasoning_effort != "low":
-                raise ModelProviderError(
-                    "openai-codex production reasoning effort must be low"
-                )
-            provider_config["reasoning_config"] = {
-                "enabled": True,
-                "effort": reasoning_effort,
-            }
-        else:
-            raise ModelProviderError(f"Unsupported Hermes provider: {provider}")
+        provider_config = _hermes_provider_config(
+            provider, model, key, base_url, reasoning_effort
+        )
         agent = AIAgent(
             **provider_config,
             enabled_toolsets=[
@@ -454,6 +528,11 @@ def run_hermes_cognition(message: str, conversation_id: str | None, key: str | N
                 or "You are Hermes Agent" in prompt
                 or "## Identity: 01-角色核心定位与人格哲学" in prompt):
             raise RuntimeError("Runtime Identity isolation failed")
+        # Core's system_context carries per-request Memory results. Hermes resumes an
+        # existing session's cached system prompt, so refresh that snapshot before the
+        # normal resume path can restore an older Memory block.
+        if agent.session_id and db.get_session(agent.session_id):
+            db.update_system_prompt(agent.session_id, prompt)
         try:
             result = _run_agent_turn(agent, message, history, system_context)
         except Exception as exc:
@@ -467,6 +546,40 @@ def run_hermes_cognition(message: str, conversation_id: str | None, key: str | N
         reply = _terminal_response(
             result, allow_intentional_silence=allow_intentional_silence
         )
+        if agent.session_id:
+            try:
+                route_changed = previous_session and (
+                    previous_session.get("model") != agent.model
+                    or (previous_provider and previous_provider != agent.provider)
+                )
+                billing_route_changed = not previous_session or any((
+                    previous_session.get("billing_provider") != agent.provider,
+                    previous_session.get("billing_base_url") != (agent.base_url or ""),
+                    previous_session.get("billing_mode") != (agent.api_mode or ""),
+                ))
+                if route_changed:
+                    db.update_session_model(
+                        agent.session_id, agent.model, provider=agent.provider
+                    )
+                elif not previous_provider:
+                    db.patch_session_model_config(
+                        agent.session_id, {"model": agent.model, "provider": agent.provider}
+                    )
+                if billing_route_changed:
+                    db.update_session_billing_route(
+                        agent.session_id,
+                        provider=agent.provider,
+                        base_url=agent.base_url or "",
+                        billing_mode=agent.api_mode or "",
+                    )
+                if route_changed or billing_route_changed:
+                    # Both Hermes route updates clear the prompt snapshot.
+                    # Restore this turn's Memory before the next resume.
+                    db.update_system_prompt(agent.session_id, prompt)
+            except Exception:
+                logger.exception("hermes_session_model_metadata_update_failed", extra={
+                    "fields": {"request_id": request_id, "session_id": agent.session_id}
+                })
         return reply, agent.session_id, result
     finally:
         if agent is not None:
@@ -479,8 +592,9 @@ def run_hermes_cognition(message: str, conversation_id: str | None, key: str | N
 async def chat(*, message: str, conversation_id: str | None,
                request_id: str | None, settings, memory, store,
                browser_tool: BrowserTool | None = None,
-               execution_ledger: ExecutionLedger | None = None) -> HermesChatResult:
-    model_selection = _hermes_model_selection(settings)
+               execution_ledger: ExecutionLedger | None = None,
+               model_profile: str | None = None) -> HermesChatResult:
+    model_selection = _hermes_model_selection(settings, model_profile)
     req_id = request_id or str(uuid.uuid4())
     ledger_started = False
     task_status = TaskStatus.NOT_EXECUTED
@@ -548,7 +662,9 @@ async def chat(*, message: str, conversation_id: str | None,
                 logger.exception("execution_ledger_write_failed", extra={"fields": {
                     "request_id": req_id, "operation": "finalize_request",
                 }})
-        raise ModelProviderError("Hermes generation failed") from exc
+        raise ModelProviderError(
+            "Hermes generation failed", code=_provider_error_code(exc)
+        ) from exc
     if ledger_started and execution_ledger is not None:
         try:
             task_status = await asyncio.to_thread(
@@ -584,13 +700,39 @@ async def chat(*, message: str, conversation_id: str | None,
     }})
     return HermesChatResult(
         reply=reply, conversation_id=session_id, request_id=req_id,
-        model=model_selection.model, retrieved_memory_count=len(retrieved),
+        model=model_selection.model, provider=model_selection.provider,
+        model_profile=model_selection.profile,
+        retrieved_memory_count=len(retrieved),
         memory_degraded=degraded, api_calls=usage.get("api_calls", 0),
         input_tokens=usage.get("input_tokens", 0),
         output_tokens=usage.get("output_tokens", 0),
         total_tokens=usage.get("total_tokens", 0),
         task_status=task_status.value,
     )
+
+
+def _provider_error_code(exc: BaseException) -> str:
+    """Classify upstream failures without exposing provider response bodies."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        status_code = getattr(current, "status_code", None)
+        if status_code is None:
+            status_code = getattr(getattr(current, "response", None), "status_code", None)
+        if status_code == 402:
+            return "insufficient_credits"
+        if status_code == 401 or status_code == 403:
+            return "authentication_failure"
+        if status_code == 429:
+            return "rate_limit"
+        name = type(current).__name__.lower()
+        if "timeout" in name:
+            return "upstream_timeout"
+        if "tool" in name and "error" in name:
+            return "tool_execution_failure"
+        current = current.__cause__ or current.__context__
+    return "provider_unavailable"
 
 
 def _extract_json_object(text: str) -> dict:

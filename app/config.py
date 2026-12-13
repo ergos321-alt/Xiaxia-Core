@@ -22,6 +22,17 @@ def _float_env(name: str, default: float) -> float:
     return float(value) if value else default
 
 
+def _read_secret_file(env_name: str) -> str | None:
+    path = os.getenv(env_name)
+    if not path:
+        return None
+    try:
+        value = Path(path).read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return value or None
+
+
 @dataclass(frozen=True, slots=True)
 class Settings:
     service_name: str = "xiaxia-core"
@@ -33,6 +44,7 @@ class Settings:
 
     model_provider: str = "qwen"
     qwen_api_key: str | None = None
+    xai_api_key: str | None = None
     qwen_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
     qwen_model: str = "qwen-flash"
     model_timeout_seconds: float = 60.0
@@ -107,6 +119,7 @@ class Settings:
                 "https://dashscope.aliyuncs.com/compatible-mode/v1",
             ).rstrip("/"),
             qwen_model=os.getenv("QWEN_MODEL", "qwen-flash"),
+            xai_api_key=_read_secret_file("XAI_API_KEY_FILE"),
             model_timeout_seconds=_float_env("MODEL_TIMEOUT_SECONDS", 60.0),
             model_temperature=_float_env("MODEL_TEMPERATURE", 0.7),
             model_max_tokens=_int_env("MODEL_MAX_TOKENS", 2048),

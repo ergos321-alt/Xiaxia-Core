@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import hmac
 import logging
+import os
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -271,12 +272,26 @@ async def runtime_status(
             )
         except BrowserClientError:
             pass
+    configured_provider = os.getenv("HERMES_PROVIDER", "custom").strip().lower()
+    default_profile = "gpt-5.6-sol" if configured_provider == "openai-codex" else "qwen"
+    default_provider = "openai-codex" if default_profile == "gpt-5.6-sol" else "custom"
+    default_model = (
+        os.getenv("HERMES_MODEL", "gpt-5.6-sol").strip()
+        if default_profile == "gpt-5.6-sol"
+        else services.settings.qwen_model
+    )
     return StatusResponse(
         service=services.settings.service_name,
         version=services.settings.version,
         environment=services.settings.environment,
         model=ComponentStatus(
-            name=services.provider.name, configured=services.provider.configured
+            name=default_model,
+            configured=(
+                services.provider.configured or default_provider == "openai-codex"
+            ),
+            server_default_profile=default_profile,
+            provider=default_provider,
+            model=default_model,
         ),
         memory=MemoryStatus(
             name=services.memory.name,
@@ -318,6 +333,7 @@ async def chat(
         result = await hermes_chat(
             message=payload.message.strip(),
             conversation_id=payload.conversation_id,
+            model_profile=payload.model_profile,
             request_id=request_id,
             settings=services.settings,
             memory=services.memory,
@@ -331,15 +347,27 @@ async def chat(
             execution_ledger=services.execution_ledger,
         )
     except ModelProviderError as exc:
+        error_status = {
+            "invalid_model_profile": status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "missing_credential": status.HTTP_503_SERVICE_UNAVAILABLE,
+            "provider_unavailable": status.HTTP_503_SERVICE_UNAVAILABLE,
+            "authentication_failure": status.HTTP_502_BAD_GATEWAY,
+            "rate_limit": status.HTTP_429_TOO_MANY_REQUESTS,
+            "insufficient_credits": status.HTTP_402_PAYMENT_REQUIRED,
+            "upstream_timeout": status.HTTP_504_GATEWAY_TIMEOUT,
+            "tool_execution_failure": status.HTTP_502_BAD_GATEWAY,
+        }.get(exc.code, status.HTTP_502_BAD_GATEWAY)
         raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
+            status_code=error_status,
             detail={
-                "code": "model_unavailable",
-                "message": "Model generation is temporarily unavailable",
+                "code": exc.code,
+                "message": "The selected model could not complete this request",
                 "request_id": request_id,
             },
         ) from exc
     response.headers["X-Model"] = result.model
+    response.headers["X-Model-Profile"] = result.model_profile
+    response.headers["X-Model-Provider"] = result.provider
     response.headers["X-Memory-Retrieved-Count"] = str(result.retrieved_memory_count)
     response.headers["X-Memory-Degraded"] = str(result.memory_degraded).lower()
     response.headers["X-Continuity-Degraded"] = "false"
@@ -350,6 +378,9 @@ async def chat(
         reply=result.reply,
         conversation_id=result.conversation_id,
         request_id=result.request_id,
+        model_profile=result.model_profile,
+        provider=result.provider,
+        model=result.model,
     )
 
 
